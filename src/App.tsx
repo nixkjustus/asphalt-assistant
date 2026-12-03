@@ -1205,6 +1205,8 @@ function ContractForm({ contract, customers, jobs, estimates, onSave, onClose }:
   const [jobType, setJobType] = useState<string>(contract?.jobType || 'residential_remove_replace');
   const [aiLoading, setAiLoading] = useState(false);
   const [signerName, setSignerName] = useState(contract?.customerSignatureName || '');
+  const [depositRequired, setDepositRequired] = useState(contract?.depositRequired ?? false);
+  const [depositPercent, setDepositPercent] = useState<number>(contract?.depositPercent ?? 20);
   const { company, logoUrl } = useCompanyInfo();
 
   const JOB_TYPES = [
@@ -1227,14 +1229,18 @@ function ContractForm({ contract, customers, jobs, estimates, onSave, onClose }:
   ];
 
   const handleAIGenerate = async () => {
-    if (!f.customerName || !f.title) { alert('Enter title and select customer first'); return; }
+    if (!f.title.trim()) { alert('Enter a contract title first'); return; }
+    if (depositRequired && (!Number.isFinite(Number(depositPercent)) || Number(depositPercent) < 1 || Number(depositPercent) > 100)) {
+      alert('Deposit percentage must be between 1 and 100.'); return;
+    }
     setAiLoading(true);
     try {
       const est = estimates.find(e => e.id === f.estimateId) || estimates.find(e => e.customerId === f.customerId);
       const job = jobs.find(j => j.id === f.jobId);
       // Pass jobType to generate job-specific contract
-      const content = await generateAIContract(f.title, f.customerName, est?.total || 0, job?.squareFootage, jobType);
-      setF(p => ({ ...p, content, jobType }));
+      const effectiveDepositPercent = depositRequired ? Math.min(100, Math.max(1, Number(depositPercent) || 1)) : undefined;
+      const content = await generateAIContract(f.title, f.customerName || 'Customer', est?.total || 0, job?.squareFootage, jobType, effectiveDepositPercent);
+      setF(p => ({ ...p, content, jobType, depositRequired, depositPercent: effectiveDepositPercent }));
     } finally { setAiLoading(false); }
   };
 
@@ -1258,6 +1264,18 @@ function ContractForm({ contract, customers, jobs, estimates, onSave, onClose }:
             {JOB_TYPES.map(t => <option key={t.value} value={t.value}>{t.label}</option>)}
           </select>
           <p className="text-[11px] text-gray-400 mt-2">Select the type of asphalt work - AI will generate contract clauses specific to that job (warranty, materials, exclusions, etc). For example, Sealcoating contract has different warranty than Remove & Replace.</p>
+        </div>
+
+        <div className="rounded-xl border-2 p-4 bg-amber-50" style={{ borderColor: company.primaryColor }}>
+          <label className="flex items-start gap-3 cursor-pointer">
+            <input type="checkbox" checked={depositRequired} onChange={e => { setDepositRequired(e.target.checked); setF(p => ({ ...p, depositRequired: e.target.checked, depositPercent: e.target.checked ? depositPercent : undefined })); }} className="mt-1 h-5 w-5 accent-amber-500" />
+            <span><span className="block font-black text-sm">Require a deposit?</span><span className="block text-xs text-gray-600 mt-1">Choose this before generating. The deposit percentage and balance terms will be written into the contract.</span></span>
+          </label>
+          {depositRequired && <div className="mt-3 ml-8 max-w-xs">
+            <label className="block text-xs font-bold mb-1">Deposit percentage of total contract price</label>
+            <div className="flex items-center gap-2"><input type="number" min="1" max="100" step="1" value={depositPercent} onChange={e => { const value = Number(e.target.value); setDepositPercent(value); setF(p => ({ ...p, depositRequired: true, depositPercent: value })); }} className="w-28 px-3 py-2 border-2 rounded-lg" /><span className="font-black">%</span></div>
+            <p className="text-[11px] text-gray-600 mt-1">AI will state the deposit due at signing and the remaining balance. A dollar amount is shown when a linked estimate has a total.</p>
+          </div>}
         </div>
 
         <div className="flex gap-2 items-center">
@@ -1299,7 +1317,7 @@ function ContractForm({ contract, customers, jobs, estimates, onSave, onClose }:
 
         <div className="flex justify-end gap-2">
           <button type="button" onClick={onClose} className="px-5 py-2.5 bg-gray-200 rounded-xl font-bold">Cancel</button>
-          <button type="button" onClick={() => onSave(f)} className="px-8 py-2.5 text-black rounded-xl font-black shadow-lg" style={{ background: company.primaryColor }}>💾 Save Contract</button>
+          <button type="button" onClick={() => onSave({ ...f, depositRequired, depositPercent: depositRequired ? depositPercent : undefined })} className="px-8 py-2.5 text-black rounded-xl font-black shadow-lg" style={{ background: company.primaryColor }}>💾 Save Contract</button>
         </div>
       </div>
     </Modal>

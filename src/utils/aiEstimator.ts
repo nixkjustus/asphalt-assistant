@@ -709,7 +709,7 @@ export async function generateAIEstimate(prompt: string, ctx?: JobContext): Prom
   };
 }
 
-export async function generateAIContract(estimateTitle: string, customerName: string, total: number, sqft?: number, jobType?: string): Promise<string> {
+export async function generateAIContract(estimateTitle: string, customerName: string, total: number, sqft?: number, jobType?: string, depositPercent?: number): Promise<string> {
   const jt = (jobType || 'residential_remove_replace').toLowerCase();
   await new Promise(r => setTimeout(r, 600));
   let scopeDetails = "";
@@ -748,6 +748,11 @@ export async function generateAIContract(estimateTitle: string, customerName: st
     warrantyDetails = `1-year workmanship for paving.`;
   }
 
+  const validDepositPercent = Number(depositPercent) > 0 && Number(depositPercent) <= 100 ? Number(depositPercent) : 0;
+  const depositPaymentTerms = validDepositPercent
+    ? `\nDeposit Due Upon Signing: ${validDepositPercent}% of the contract price${total > 0 ? ` ($${(total * validDepositPercent / 100).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })})` : ''}.\nRemaining Balance: ${100 - validDepositPercent}% of the contract price, due upon completion unless otherwise agreed in writing.`
+    : '';
+
   return `PAVING CONTRACT - ${jt.toUpperCase().replace(/_/g, ' ')} - BLACK GOLD ASPHALT & SEALCOATING
 
 This Agreement is entered into on ${new Date().toLocaleDateString()} by and between Black Gold Asphalt & Sealcoating (Contractor) and ${customerName} (Customer) for the project: ${estimateTitle}.
@@ -763,7 +768,7 @@ Approximate area: ${sqft ? sqft.toLocaleString() + ' sq ft' : 'per plans'}.
 ${materialsDetails}
 
 3. PRICE & PAYMENT:
-Total Contract Price: $${total.toLocaleString('en-US', { minimumFractionDigits: 2 })}.
+Total Contract Price: $${total.toLocaleString('en-US', { minimumFractionDigits: 2 })}.${depositPaymentTerms}
 
 4. SCHEDULE:
 Work to begin within 7-14 business days of deposit, signed contract, and weather permitting.

@@ -203,6 +203,8 @@ export interface Contract {
   title: string;
   content: string;
   jobType?: string;
+  depositRequired?: boolean;
+  depositPercent?: number;
   status: 'draft' | 'sent' | 'signed' | 'active';
   signedAt?: string;
   signatureData?: string;
