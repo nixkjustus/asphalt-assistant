@@ -58,11 +58,26 @@ function saveSession(userId: string | null) {
   } catch {}
 }
 
+function normalizeUserTenants(input: User[]): User[] {
+  const admins = input.filter(u => u.role === 'admin');
+  const legacyOwner = admins.find(u => u.email?.toLowerCase() === 'justusasphalt@gmail.com' || u.username?.toLowerCase() === 'admin');
+  return input.map(u => {
+    if (u.tenantId) return u;
+    if (u.role === 'admin') return { ...u, tenantId: u.id };
+    const createdByAdmin = admins.find(a => a.id === u.createdBy);
+    const fallbackAdmin = admins.length === 1 ? admins[0] : legacyOwner;
+    return { ...u, tenantId: createdByAdmin?.id || fallbackAdmin?.id || u.id };
+  });
+}
+
 // Cloud sync helpers for users
-async function cloudGetUsers(): Promise<User[] | null> {
+async function cloudGetUsers(tenantId: string, actor: User): Promise<User[] | null> {
   try {
-    if (!navigator.onLine) return null;
-    const res = await fetch('/.netlify/functions/users', { method: 'GET' });
+    if (!navigator.onLine || !tenantId) return null;
+    const res = await fetch(`/.netlify/functions/users?tenantId=${encodeURIComponent(tenantId)}`, {
+      method: 'GET',
+      headers: { 'X-Actor-Id': actor.id, 'X-Actor-Password-Hash': actor.passwordHash },
+    });
     if (!res.ok) return null;
     const data = await res.json();
     if (Array.isArray(data)) return data;
@@ -72,13 +87,13 @@ async function cloudGetUsers(): Promise<User[] | null> {
   }
 }
 
-async function cloudCreateUser(user: User): Promise<boolean> {
+async function cloudCreateUser(user: User, actor?: User): Promise<boolean> {
   try {
     if (!navigator.onLine) return false;
     const res = await fetch('/.netlify/functions/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'create', user }),
+      body: JSON.stringify({ action: 'create', user, actorId: actor?.id, actorPasswordHash: actor?.passwordHash }),
     });
     return res.ok;
   } catch {
@@ -86,13 +101,13 @@ async function cloudCreateUser(user: User): Promise<boolean> {
   }
 }
 
-async function cloudUpdateUser(user: User): Promise<boolean> {
+async function cloudUpdateUser(user: User, actor?: User): Promise<boolean> {
   try {
     if (!navigator.onLine) return false;
     const res = await fetch('/.netlify/functions/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'update', user }),
+      body: JSON.stringify({ action: 'update', user, actorId: actor?.id, actorPasswordHash: actor?.passwordHash }),
     });
     return res.ok;
   } catch {
@@ -100,13 +115,13 @@ async function cloudUpdateUser(user: User): Promise<boolean> {
   }
 }
 
-async function cloudDeleteUser(userId: string): Promise<boolean> {
+async function cloudDeleteUser(userId: string, tenantId: string, actor?: User): Promise<boolean> {
   try {
     if (!navigator.onLine) return false;
     const res = await fetch('/.netlify/functions/users', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'delete', user: { id: userId } }),
+      body: JSON.stringify({ action: 'delete', tenantId, user: { id: userId, tenantId }, actorId: actor?.id, actorPasswordHash: actor?.passwordHash }),
     });
     return res.ok;
   } catch {
@@ -136,122 +151,74 @@ export function useAuth() {
   const [currentUser, setCurrentUser] = useState<User | null>(null);
   const [loading, setLoading] = useState(true);
 
-  // Init users and session with cloud sync
+  // Load only the signed-in account's users from cloud. Never fetch the global user directory.
   useEffect(() => {
     const init = async () => {
-      let loaded = loadUsers();
-      
-      // If no users, create default admin
+      let loaded = normalizeUserTenants(loadUsers());
+      const session = loadSession();
+      let active = session ? loaded.find(u => u.id === session.userId && u.isActive) || null : null;
+
+      // On a fresh install, resolve the platform's built-in admin from cloud first.
+      // This avoids creating a different random admin identity on every device.
       if (loaded.length === 0) {
         const defaultHash = await hashPassword('BlackGold123');
-        const admin: User = {
-          id: uuidv4(),
-          username: 'admin',
-          passwordHash: defaultHash,
-          displayName: 'Owner - Black Gold',
-          email: 'justusasphalt@gmail.com',
-          role: 'admin',
-          permissions: DEFAULT_PERMISSIONS.admin,
-          isActive: true,
-          createdAt: new Date().toISOString(),
-        };
-        loaded = [admin];
-        saveUsers(loaded);
-        // Also try to save to cloud
-        if (navigator.onLine) {
-          await cloudCreateUser(admin);
+        const cloudAdmin = navigator.onLine ? await cloudLogin('admin', defaultHash) : null;
+        if (cloudAdmin) {
+          const tenantId = cloudAdmin.tenantId || cloudAdmin.id;
+          loaded = await cloudGetUsers(tenantId, cloudAdmin) || [cloudAdmin];
+          loaded = normalizeUserTenants(loaded).filter(u => u.tenantId === tenantId);
+          if (!loaded.some(u => u.id === cloudAdmin.id)) loaded.unshift({ ...cloudAdmin, tenantId });
+          active = null;
+        } else {
+          const id = uuidv4();
+          const admin: User = {
+            id,
+            tenantId: id,
+            username: 'admin',
+            passwordHash: defaultHash,
+            displayName: 'Owner - Black Gold',
+            email: 'justusasphalt@gmail.com',
+            role: 'admin',
+            permissions: DEFAULT_PERMISSIONS.admin,
+            isActive: true,
+            createdAt: new Date().toISOString(),
+          };
+          loaded = [admin];
+          saveUsers(loaded);
+          if (navigator.onLine) await cloudCreateUser(admin);
+          console.log('Default admin initialized for this account.');
         }
-        console.log('Default admin created: admin / BlackGold123');
-      } else {
-        // Try to sync with cloud - FIXED for cross-device same username
+      } else if (active) {
+        const tenantId = active.tenantId || active.id;
+        active = { ...active, tenantId };
+        const localAccountUsers = loaded.filter(u => u.tenantId === tenantId).map(u => ({ ...u, tenantId }));
         if (navigator.onLine) {
-          try {
-            const cloudUsers = await cloudGetUsers();
-            if (cloudUsers && cloudUsers.length > 0) {
-              console.log(`☁️ Found ${cloudUsers.length} users in cloud, merging with ${loaded.length} local`);
-              
-              // NEW MERGE LOGIC: Cloud wins for same username to ensure same userId across devices
-              // This fixes: Device A admin id X, Device B admin id Y (different) -> should use X (cloud) for both
-              // So data saved per userId will be same across devices
-              const mergedMap = new Map<string, User>(); // key = username lowercased
-              // Add local users to map
-              for (const u of loaded) {
-                mergedMap.set(u.username.toLowerCase(), u);
-              }
-              // Cloud users overwrite local if same username (cloud is source of truth for id)
-              let hasChanges = false;
-              for (const cu of cloudUsers) {
-                const key = cu.username.toLowerCase();
-                const existing = mergedMap.get(key);
-                if (!existing) {
-                  // New user from cloud, add it
-                  mergedMap.set(key, cu);
-                  hasChanges = true;
-                  console.log(`☁️ Adding new user from cloud: ${cu.username} (${cu.id})`);
-                } else if (existing.id !== cu.id) {
-                  // Same username but different id - use cloud's id to keep data consistent across devices
-                  console.log(`☁️ Same username ${cu.username} has different ids: local ${existing.id} vs cloud ${cu.id} - using cloud id to sync data`);
-                  mergedMap.set(key, cu);
-                  hasChanges = true;
-                } else {
-                  // Same id, keep cloud version if newer (compare lastLogin or updated)
-                  // For now, keep existing but could update
-                }
-                // Also check by email
-                const emailKey = cu.email?.toLowerCase();
-                if (emailKey && !mergedMap.has(emailKey)) {
-                  // Ensure email not duplicate
-                }
-              }
-
-              const merged = Array.from(mergedMap.values());
-              
-              // If merged has changes or cloud has admin that local also has but with different id, use merged
-              if (hasChanges || merged.length !== loaded.length) {
-                console.log(`☁️ Merged users: ${loaded.length} local + ${cloudUsers.length} cloud -> ${merged.length} total, using cloud ids for same usernames`);
-                loaded = merged;
-                saveUsers(loaded);
-                
-                // If current session was for local admin that got replaced by cloud admin with different id, update session
-                const sess = loadSession();
-                if (sess) {
-                  const oldUser = loaded.find(u => u.id === sess.userId);
-                  if (!oldUser) {
-                    // Session id no longer exists (was replaced by cloud id), try find by username
-                    const prevLocalAdmin = loadUsers().find(u => u.id === sess.userId);
-                    if (prevLocalAdmin) {
-                      const newUserWithSameUsername = merged.find(u => u.username.toLowerCase() === prevLocalAdmin.username.toLowerCase());
-                      if (newUserWithSameUsername && newUserWithSameUsername.id !== sess.userId) {
-                        console.log(`🔄 Updating session from old id ${sess.userId} to new cloud id ${newUserWithSameUsername.id} for same username`);
-                        saveSession(newUserWithSameUsername.id);
-                      }
-                    }
-                  }
-                }
-              } else if (loaded.length === 1 && loaded[0].username === 'admin' && cloudUsers.length === 1 && cloudUsers[0].username === 'admin' && loaded[0].id !== cloudUsers[0].id) {
-                // Special case: both have single admin but different ids - use cloud
-                console.log('☁️ Both have single admin with different ids - using cloud admin id for cross-device sync');
-                loaded = cloudUsers;
-                saveUsers(loaded);
-              }
+          const cloudUsers = await cloudGetUsers(tenantId, active);
+          if (cloudUsers) {
+            const cloudIds = new Set(cloudUsers.map(u => u.id));
+            // Migrate this account's pre-tenant local roster to its own scoped cloud list.
+            for (const localUser of localAccountUsers) {
+              if (!cloudIds.has(localUser.id)) await cloudCreateUser(localUser, active);
             }
-          } catch (e) {
-            console.warn('Cloud users sync failed', e);
+            const byId = new Map<string, User>();
+            localAccountUsers.forEach(u => byId.set(u.id, u));
+            cloudUsers.forEach(u => {
+              if ((u.tenantId || tenantId) === tenantId) byId.set(u.id, { ...u, tenantId });
+            });
+            loaded = Array.from(byId.values());
+          } else {
+            loaded = localAccountUsers;
           }
+        } else {
+          loaded = localAccountUsers;
         }
+        if (!loaded.some(u => u.id === active!.id)) loaded.unshift(active);
+        saveUsers(loaded);
       }
 
       setUsers(loaded);
-
-      // Restore session
-      const sess = loadSession();
-      if (sess) {
-        const u = loaded.find(x => x.id === sess.userId && x.isActive);
-        if (u) {
-          setCurrentUser(u);
-        }
-      }
-
+      const restored = active || (session ? loaded.find(u => u.id === session.userId && u.isActive) || null : null);
+      if (restored) setCurrentUser(restored);
       setLoading(false);
     };
     init();
@@ -266,53 +233,43 @@ export function useAuth() {
 
   const login = useCallback(async (username: string, password: string): Promise<{ success: boolean; message?: string; user?: User }> => {
     const hash = await hashPassword(password);
-    
-    // Try local first
-    let user = users.find(u => (u.username.toLowerCase() === username.toLowerCase() || u.email.toLowerCase() === username.toLowerCase()) && u.isActive);
-    
-    // If not found locally and online, try cloud
-    if (!user && navigator.onLine) {
-      try {
-        const cloudUser = await cloudLogin(username, hash);
-        if (cloudUser) {
-          user = cloudUser;
-          // Save cloud user to local
-          setUsers(prev => {
-            const exists = prev.find(p => p.id === cloudUser.id);
-            if (exists) return prev;
-            const updated = [...prev, cloudUser];
-            saveUsers(updated);
-            return updated;
-          });
-        }
-      } catch (e) {
-        console.warn('Cloud login failed', e);
-      }
+
+    // Prefer the cloud credential match while online so a stale local account with
+    // the same username can never select the wrong company's owner record.
+    let user: User | null = navigator.onLine ? await cloudLogin(username, hash) : null;
+    if (user) {
+      const tenantId = user.tenantId || user.id;
+      user = { ...user, tenantId, lastLoginAt: new Date().toISOString() };
+      let accountUsers = await cloudGetUsers(tenantId, user);
+      if (!accountUsers) accountUsers = users.filter(u => u.tenantId === tenantId);
+      const byId = new Map<string, User>();
+      normalizeUserTenants(accountUsers).filter(u => u.tenantId === tenantId).forEach(u => byId.set(u.id, { ...u, tenantId }));
+      byId.set(user.id, user);
+      const scopedUsers = Array.from(byId.values());
+      setUsers(scopedUsers);
+      saveUsers(scopedUsers);
+      setCurrentUser(user);
+      saveSession(user.id);
+      return { success: true, user };
     }
 
-    if (!user) {
-      return { success: false, message: 'User not found or deactivated. If you created account on another device, make sure you are online to sync.' };
+    // Offline fallback: only accept a local user when both the login and password hash match.
+    const localUser = users.find(u =>
+      (u.username.toLowerCase() === username.toLowerCase() || u.email.toLowerCase() === username.toLowerCase()) &&
+      u.isActive && u.passwordHash === hash
+    );
+    if (!localUser) {
+      return { success: false, message: 'User not found or password incorrect. If this account was created on another device, connect to the internet and try again.' };
     }
-    if (user.passwordHash !== hash) {
-      return { success: false, message: 'Invalid password' };
-    }
-
-    const updatedUsers = users.map(u => u.id === user!.id ? { ...u, lastLoginAt: new Date().toISOString() } : u);
-    // If user came from cloud and wasn't in local list, add it
-    let finalUsers = updatedUsers;
-    if (!users.some(u => u.id === user!.id)) {
-      finalUsers = [...users, { ...user, lastLoginAt: new Date().toISOString() }];
-    }
-    setUsers(finalUsers);
-    const updatedUser = { ...user, lastLoginAt: new Date().toISOString() };
+    const tenantId = localUser.tenantId || localUser.id;
+    const updatedUser = { ...localUser, tenantId, lastLoginAt: new Date().toISOString() };
+    const scopedUsers = normalizeUserTenants(users).filter(u => u.tenantId === tenantId).map(u => ({ ...u, tenantId }));
+    if (!scopedUsers.some(u => u.id === updatedUser.id)) scopedUsers.unshift(updatedUser);
+    setUsers(scopedUsers);
+    saveUsers(scopedUsers);
     setCurrentUser(updatedUser);
     saveSession(updatedUser.id);
-    
-    // Sync last login to cloud
-    if (navigator.onLine) {
-      cloudUpdateUser(updatedUser);
-    }
-    
+    if (navigator.onLine && updatedUser.role === 'admin') await cloudCreateUser(updatedUser, updatedUser);
     return { success: true, user: updatedUser };
   }, [users]);
 
@@ -342,18 +299,19 @@ export function useAuth() {
       permissions: perms,
       isActive: true,
       createdAt: new Date().toISOString(),
-      createdBy: createdById,
+      createdBy: createdById || currentUser?.id,
+      tenantId: currentUser?.tenantId || currentUser?.id,
     };
 
     setUsers(prev => [...prev, newUser]);
     
     // Sync to cloud
     if (navigator.onLine) {
-      await cloudCreateUser(newUser);
+      await cloudCreateUser(newUser, currentUser || undefined);
     }
     
     return { success: true, user: newUser };
-  }, [users]);
+  }, [users, currentUser]);
 
   const updateUser = useCallback(async (id: string, patch: Partial<User> & { password?: string }): Promise<{ success: boolean; message?: string }> => {
     const user = users.find(u => u.id === id);
@@ -385,7 +343,7 @@ export function useAuth() {
     }
 
     if (navigator.onLine) {
-      await cloudUpdateUser(updated);
+      await cloudUpdateUser(updated, currentUser || undefined);
     }
 
     return { success: true };
@@ -403,7 +361,7 @@ export function useAuth() {
     setUsers(prev => prev.filter(u => u.id !== id));
     
     if (navigator.onLine) {
-      cloudDeleteUser(id);
+      cloudDeleteUser(id, user.tenantId || currentUser?.tenantId || currentUser?.id || '', currentUser || undefined);
     }
     
     return { success: true };
@@ -419,11 +377,11 @@ export function useAuth() {
     setUsers(prev => prev.map(u => u.id === id ? updated : u));
     
     if (navigator.onLine) {
-      cloudUpdateUser(updated);
+      cloudUpdateUser(updated, currentUser || undefined);
     }
     
     return { success: true };
-  }, [users]);
+  }, [users, currentUser]);
 
   const can = useCallback((module: ModuleName, action: keyof PermissionsMap[ModuleName]): boolean => {
     if (!currentUser) return false;

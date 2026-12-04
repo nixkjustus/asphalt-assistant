@@ -221,36 +221,19 @@ export default function App() {
     try {
       // Clear existing data to start fresh for new company
       // IMPORTANT: Also clear per-user keys to avoid cross-contamination
-      const keysToClear = ['ap_customers','ap_jobs','ap_estimates','ap_invoices','ap_contracts','bg_users','bg_session','bg_subscription','bg_company'];
-      keysToClear.forEach(k => { 
-        try { 
-          localStorage.removeItem(k);
-          // Also clear per-user variants
-          Object.keys(localStorage).forEach(lsKey => {
-            if (lsKey.startsWith(k+'_')) localStorage.removeItem(lsKey);
-          });
-        } catch {} 
+      // Clear only legacy, unscoped values for the currently open browser session.
+      // Keep other account-specific caches so creating a second company cannot erase
+      // data already stored under another account's user ID.
+      ['ap_customers','ap_jobs','ap_estimates','ap_invoices','ap_contracts','bg_users','bg_session','bg_subscription','bg_company'].forEach(k => {
+        try { localStorage.removeItem(k); } catch {}
       });
-      // Clear ALL per-user data to ensure fresh start for new company (except platform Stripe which is global)
-      try {
-        const allKeys = Object.keys(localStorage);
-        allKeys.forEach(k => {
-          // Keep platform stripe config (global for all companies - owner controls where money goes)
-          if (k === 'bg_platform_stripe' || k.startsWith('bg_platform_')) return;
-          // Clear any per-user keys or global ap_ / bg_company / bg_users etc for fresh account
-          // But we already cleared global via keysToClear, now clear per-user variants
-          if (k.startsWith('bg_company_') || k.startsWith('ap_customers_') || k.startsWith('ap_jobs_') || k.startsWith('ap_estimates_') || k.startsWith('ap_invoices_') || k.startsWith('ap_contracts_') || k.startsWith('bg_last_sync_') || k.startsWith('bg_measurements_') || k.startsWith('bg_subscription_')) {
-            localStorage.removeItem(k);
-          }
-        });
-        console.log('🧹 Cleared all per-user data for fresh signup, kept platform Stripe');
-      } catch {}
 
       // Create admin user FIRST so we have userId for per-user company save
       const hash = await hashPassword(signupData.admin.password);
       const newAdminId = uuidv4();
       const newAdmin = {
         id: newAdminId,
+        tenantId: newAdminId,
         username: signupData.admin.username.trim(),
         passwordHash: hash,
         displayName: signupData.admin.displayName.trim(),
@@ -264,6 +247,18 @@ export default function App() {
       // Save users and session FIRST - so company save can use per-user key
       localStorage.setItem('bg_users', JSON.stringify([newAdmin]));
       localStorage.setItem('bg_session', JSON.stringify({ userId: newAdmin.id }));
+      if (navigator.onLine) {
+        try {
+          const registration = await fetch('/.netlify/functions/users', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'create', user: newAdmin }),
+          });
+          if (!registration.ok) console.warn('Cloud account registration failed:', await registration.text());
+        } catch (cloudError) {
+          console.warn('Cloud account registration unavailable; account remains local until it can sync.', cloudError);
+        }
+      }
       try {
         window.dispatchEvent(new CustomEvent('bg_session_changed', { detail: { userId: newAdmin.id } }));
       } catch {}
@@ -345,7 +340,7 @@ export default function App() {
     } catch { return false; }
   }
 
-  const isPlatformOwner = auth.currentUser?.username?.toLowerCase() === 'admin' || auth.currentUser?.email?.toLowerCase() === 'justusasphalt@gmail.com' || auth.currentUser?.email?.toLowerCase() === 'support@asphaltassistant.com';
+  const isPlatformOwner = auth.currentUser?.email?.toLowerCase() === 'justusasphalt@gmail.com' || auth.currentUser?.email?.toLowerCase() === 'support@asphaltassistant.com';
   const visibleNav = NAV_ITEMS.filter(item => {
     if (item.module === 'platform') return isPlatformOwner; // Only owner sees Owner Panel
     return auth.canViewModule(item.module);

@@ -238,6 +238,8 @@ export interface User {
   createdAt: string;
   lastLoginAt?: string;
   createdBy?: string;
+  // Account-level tenant. Team members share the owning admin's tenant ID.
+  tenantId?: string;
   // Optional: link to company
   companyId?: string;
 }
