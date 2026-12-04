@@ -198,7 +198,10 @@ export function useAuth() {
             const cloudIds = new Set(cloudUsers.map(u => u.id));
             // Migrate this account's pre-tenant local roster to its own scoped cloud list.
             for (const localUser of localAccountUsers) {
-              if (!cloudIds.has(localUser.id)) await cloudCreateUser(localUser, active);
+              if (!cloudIds.has(localUser.id)) {
+                const selfRegisteringOwner = localUser.id === tenantId && localUser.role === 'admin' && localUser.id === active.id;
+                await cloudCreateUser(localUser, selfRegisteringOwner ? undefined : active);
+              }
             }
             const byId = new Map<string, User>();
             localAccountUsers.forEach(u => byId.set(u.id, u));
